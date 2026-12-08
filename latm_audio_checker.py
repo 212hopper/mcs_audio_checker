@@ -60,11 +60,6 @@ TEAMS_WEBHOOK_URL = (os.getenv('TEAMS_WEBHOOK_URL') or '').strip().strip('"').st
 POLL_INTERVAL = int(os.getenv('POLL_INTERVAL', '600'))  # Default 600 seconds (10 minutes)
 print(f"Poll interval set to: {POLL_INTERVAL} seconds ({POLL_INTERVAL/60} minutes)")
 
-# === DATA RETENTION CONFIG ===
-RETENTION_DAYS = max(1, int(os.getenv('RETENTION_DAYS', '30')))  # Delete snapshots older than this
-CLEANUP_BATCH_SIZE = max(1, int(os.getenv('CLEANUP_BATCH_SIZE', '200')))
-print(f"Retention period set to: {RETENTION_DAYS} days")
-
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 
@@ -362,6 +357,7 @@ def run_latm_check():
     response = get_all_channels_stats()
     affected = find_aac_latm_sources(response)
     if not affected:
+        print(f"Nothing found, sleeping for {int(POLL_INTERVAL / 60)} minutes")
         return []
 
     for line in format_latm_findings(affected):
