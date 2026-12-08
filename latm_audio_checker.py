@@ -251,12 +251,12 @@ def get_all_channels_stats():
 
 
 def is_alarm_source(label):
-    """Only alarm on sources whose label ends with _A or _B."""
-    return str(label or "").endswith(("_A", "_B"))
+    """Only alarm on sources whose label ends with _A, _B, _C or _D."""
+    return str(label or "").endswith(("_A", "_B", "_C", "_D"))
 
 
 def find_aac_latm_sources(api_response):
-    """Return _A/_B sources that have at least one audio component using AAC LATM."""
+    """Return _A/_B/_C/_D sources that have at least one audio component using AAC LATM."""
     items = api_response.get("data", []) if isinstance(api_response, dict) else api_response
     if not isinstance(items, list):
         return []
