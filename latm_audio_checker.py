@@ -1,0 +1,383 @@
+import requests
+import json
+import urllib3
+import os
+import sys
+import base64
+import time
+import pyodbc
+from datetime import datetime, timedelta
+
+
+def load_env_file(path=".env"):
+    """Load KEY=value pairs from .env if present. Container env vars take precedence."""
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+load_env_file()
+
+# === CONFIG - READ FROM ENVIRONMENT VARIABLES ===
+mcs_ip_primary = os.getenv('MCS_IP_PRIMARY')
+mcs_ip_secondary = os.getenv('MCS_IP_SECONDARY')
+access_port = os.getenv('MCS_PORT', '443')
+
+if not mcs_ip_primary or not mcs_ip_secondary:
+    raise Exception("MCS_IP_PRIMARY and MCS_IP_SECONDARY environment variables are required")
+
+base_primary = f"https://{mcs_ip_primary}:{access_port}"
+base_secondary = f"https://{mcs_ip_secondary}:{access_port}"
+
+username = os.getenv('MCS_USERNAME')
+password = os.getenv('MCS_PASSWORD')
+
+if not username or not password:
+    raise Exception("MCS_USERNAME and MCS_PASSWORD environment variables are required")
+
+# === SQL SERVER CONFIG ===
+SQL_SERVER = os.getenv('SQL_SERVER')
+SQL_DATABASE = os.getenv('SQL_DATABASE')
+SQL_USERNAME = os.getenv('SQL_USERNAME')
+SQL_PASSWORD = os.getenv('SQL_PASSWORD')
+
+if not SQL_SERVER or not SQL_USERNAME or not SQL_PASSWORD:
+    raise Exception("SQL_SERVER, SQL_USERNAME, and SQL_PASSWORD environment variables are required")
+
+# === TEAMS WEBHOOK CONFIG ===
+TEAMS_WEBHOOK_URL = (os.getenv('TEAMS_WEBHOOK_URL') or '').strip().strip('"').strip("'")
+
+# === POLL INTERVAL CONFIG ===
+POLL_INTERVAL = int(os.getenv('POLL_INTERVAL', '600'))  # Default 600 seconds (10 minutes)
+print(f"Poll interval set to: {POLL_INTERVAL} seconds ({POLL_INTERVAL/60} minutes)")
+
+# === DATA RETENTION CONFIG ===
+RETENTION_DAYS = max(1, int(os.getenv('RETENTION_DAYS', '30')))  # Delete snapshots older than this
+CLEANUP_BATCH_SIZE = max(1, int(os.getenv('CLEANUP_BATCH_SIZE', '200')))
+print(f"Retention period set to: {RETENTION_DAYS} days")
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+
+# === Pure-Python JWT exp extractor ===
+def get_jwt_exp(token):
+    try:
+        payload = token.split('.')[1]
+        payload += '=' * (-len(payload) % 4)
+        decoded = base64.b64decode(payload)
+        return json.loads(decoded).get("exp", 0)
+    except:
+        return 0
+
+
+# === Single DB connection function ===
+def get_db_connection():
+    return pyodbc.connect(
+        f'Driver={{ODBC Driver 18 for SQL Server}};'
+        f'Server={SQL_SERVER};'
+        f'Database={SQL_DATABASE};'
+        f'UID={SQL_USERNAME};'
+        f'PWD={SQL_PASSWORD};'
+        f'TrustServerCertificate=yes;'
+    )
+
+
+def get_token_columns(base_url):
+    """Return the column names for the given base_url"""
+    if base_url == base_primary:
+        return "token_access_primary", "token_refresh_primary", "token_exp_primary"
+    else:
+        return "token_access_secondary", "token_refresh_secondary", "token_exp_secondary"
+
+
+def load_token(base_url):
+    try:
+        access_col, refresh_col, exp_col = get_token_columns(base_url)
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT {access_col}, {refresh_col}, {exp_col} FROM dbo.mcs_admin WHERE id = 1")
+        row = cursor.fetchone()
+        conn.close()
+
+        if not row or not row[0]:
+            return None
+
+        token_access, token_refresh, token_exp = row
+        exp = int(token_exp) if token_exp else 0
+
+        if exp and exp > time.time() + 60:
+            return {
+                "access_token": token_access,
+                "refresh_token": token_refresh,
+                "exp": exp
+            }
+    except Exception as e:
+        print(f"Token load error: {e}")
+
+    return None
+
+
+def save_token(access_token, refresh_token, base_url):
+    try:
+        exp = get_jwt_exp(access_token)
+        access_col, refresh_col, exp_col = get_token_columns(base_url)
+
+        conn = get_db_connection()
+        cursor = conn.cursor()
+        cursor.execute(f"""
+            UPDATE dbo.mcs_admin 
+            SET {access_col} = ?, {refresh_col} = ?, {exp_col} = ?
+            WHERE id = 1
+        """, (access_token, refresh_token, int(exp)))
+        conn.commit()
+        conn.close()
+        server = "PRIMARY" if base_url == base_primary else "SECONDARY"
+        print(f"Token saved to database ({server})")
+    except Exception as e:
+        print(f"Token save error: {e}")
+        raise
+
+
+def login(base_url):
+    print(f"Logging in to {base_url}/api/5.1/auth/login ...")
+    url = f"{base_url}/api/5.1/auth/login"
+    r = requests.post(
+        url,
+        json={"username": username, "password": password},
+        headers={"accept": "application/json", "content-type": "application/json"},
+        verify=False,
+        timeout=10
+    )
+    r.raise_for_status()
+    data = r.json()["data"]
+    save_token(data["access_token"], data["refresh_token"], base_url)
+    return data["access_token"]
+
+
+def refresh_token(base_url, refresh_token_str):
+    print("Refreshing access token...")
+    url = f"{base_url}/api/5.1/auth/token/refresh"
+    r = requests.post(
+        url,
+        json={"refresh_token": refresh_token_str},
+        headers={"accept": "application/json", "content-type": "application/json"},
+        verify=False,
+        timeout=10
+    )
+    if r.status_code >= 400:
+        raise Exception("Refresh failed")
+    data = r.json()["data"]
+    save_token(data["access_token"], data["refresh_token"], base_url)
+    return data["access_token"]
+
+
+# === Global token cache ===
+_cached_tokens = {}
+_refresh_tokens = {}
+
+
+def get_valid_token(base_url):
+    global _cached_tokens, _refresh_tokens
+
+    cache = load_token(base_url)
+    if cache:
+        _cached_tokens[base_url] = cache["access_token"]
+        _refresh_tokens[base_url] = cache["refresh_token"]
+
+    if base_url in _refresh_tokens:
+        try:
+            _cached_tokens[base_url] = refresh_token(base_url, _refresh_tokens[base_url])
+            return _cached_tokens[base_url]
+        except:
+            print("Refresh failed, will try login")
+
+    try:
+        _cached_tokens[base_url] = login(base_url)
+        cache = load_token(base_url)
+        if cache:
+            _refresh_tokens[base_url] = cache["refresh_token"]
+        return _cached_tokens[base_url]
+    except Exception as e:
+        print(f"Login failed on {base_url}: {e}")
+        raise Exception("Could not authenticate to MCS")
+
+
+def bearer_token(base_url):
+    global _cached_tokens
+    if base_url not in _cached_tokens or not _cached_tokens[base_url]:
+        _cached_tokens[base_url] = get_valid_token(base_url)
+    return _cached_tokens[base_url]
+
+
+def send_api_get_call(full_path, base_url=base_primary):
+    global _cached_tokens
+
+    url = base_url + full_path
+    headers = {
+        "Authorization": f"Bearer {bearer_token(base_url)}",
+        "Accept": "application/json"
+    }
+
+    try:
+        r = requests.get(url, headers=headers, verify=False, timeout=60)
+        if r.status_code == 401:
+            print("401 Unauthorized → forcing token refresh")
+            _cached_tokens[base_url] = None
+            headers["Authorization"] = f"Bearer {bearer_token(base_url)}"
+            r = requests.get(url, headers=headers, verify=False, timeout=60)
+        r.raise_for_status()
+        return r.json()
+    except requests.exceptions.HTTPError as e:
+        if "401" in str(e):
+            print("Still 401 after retry → trying secondary")
+            return send_api_get_call(full_path, base_secondary)
+        raise
+
+
+# === API Functions ===
+def get_all_channels_stats():
+    """Fetch all channel statistics from MCS API"""
+    try:
+        print("Fetching channel stats from primary...")
+        return send_api_get_call("/api/5.1/channels/status")
+    except Exception as e:
+        print(f"Primary failed ({e}) → trying secondary")
+        return send_api_get_call("/api/5.1/channels/status", base_secondary)
+
+
+def is_alarm_source(label):
+    """Only alarm on sources whose label ends with _A or _B."""
+    return str(label or "").endswith(("_A", "_B"))
+
+
+def find_aac_latm_sources(api_response):
+    """Return _A/_B sources that have at least one audio component using AAC LATM."""
+    items = api_response.get("data", []) if isinstance(api_response, dict) else api_response
+    if not isinstance(items, list):
+        return []
+
+    affected = []
+    for source in items:
+        label = source.get("label")
+        if not is_alarm_source(label):
+            continue
+        status = source.get("status") or {}
+        components = status.get("components") or []
+        latm_audio = []
+        for component in components:
+            if str(component.get("content_type", "")).lower() != "audio":
+                continue
+            codec = str(component.get("codec") or "")
+            if "LATM" in codec.upper():
+                latm_audio.append(component)
+        if latm_audio:
+            affected.append({
+                "label": label,
+                "uuid": source.get("uuid"),
+                "device": source.get("device"),
+                "audio": latm_audio,
+            })
+    return affected
+
+
+def format_latm_findings(affected):
+    """Build source-name + PID lines for logs and Teams."""
+    lines = []
+    for source in affected:
+        name = source.get("label") or source.get("uuid") or "unknown source"
+        pids = ", ".join(f"PID {comp.get('pid')}" for comp in source["audio"])
+        lines.append(f"{name} — {pids}")
+    return lines
+
+
+def post_latm_sources_to_teams(affected):
+    """Post source names and LATM PIDs to Teams. No-op when the list is empty."""
+    if not affected:
+        return
+
+    if not TEAMS_WEBHOOK_URL:
+        print("TEAMS_WEBHOOK_URL is not set — skipping Teams post")
+        return
+
+    lines = format_latm_findings(affected)
+    text = (
+        f"{len(affected)} source(s) using AAC LATM:\n\n"
+        + "\n".join(f"- {line}" for line in lines)
+    )
+    facts = []
+    for source in affected:
+        name = source.get("label") or source.get("uuid") or "unknown source"
+        pids = ", ".join(f"PID {comp.get('pid')}" for comp in source["audio"])
+        facts.append({"title": name, "value": pids})
+
+    payload = {
+        "text": text,
+        "title": "AAC LATM codec detected",
+        "type": "message",
+        "attachments": [
+            {
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "contentUrl": None,
+                "content": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard",
+                    "version": "1.4",
+                    "body": [
+                        {
+                            "type": "TextBlock",
+                            "size": "Medium",
+                            "weight": "Bolder",
+                            "text": "AAC LATM codec detected",
+                        },
+                        {
+                            "type": "TextBlock",
+                            "text": "The following sources contain LATM audio, these lines will need normalised if not in use or escalated to supplier if for an upcoming event:",
+                            "wrap": True,
+                        },
+                        {
+                            "type": "FactSet",
+                            "facts": facts,
+                        },
+                    ],
+                },
+            }
+        ],
+    }
+    r = requests.post(TEAMS_WEBHOOK_URL, json=payload, timeout=15)
+    r.raise_for_status()
+    print(f"Posted {len(affected)} AAC LATM source(s) to Teams")
+
+
+def run_latm_check():
+    response = get_all_channels_stats()
+    affected = find_aac_latm_sources(response)
+    if not affected:
+        return []
+
+    for line in format_latm_findings(affected):
+        print(line)
+    post_latm_sources_to_teams(affected)
+    return affected
+
+
+if __name__ == "__main__":
+    run_once = "--once" in sys.argv
+    while True:
+        try:
+            run_latm_check()
+        except Exception as e:
+            print(f"LATM check failed: {e}")
+        if run_once:
+            break
+        time.sleep(POLL_INTERVAL)
+
