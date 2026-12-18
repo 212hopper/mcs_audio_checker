@@ -6,7 +6,7 @@ import sys
 import base64
 import time
 import pyodbc
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 
 def load_env_file(path=".env"):
@@ -59,6 +59,11 @@ TEAMS_WEBHOOK_URL = (os.getenv('TEAMS_WEBHOOK_URL') or '').strip().strip('"').st
 # === POLL INTERVAL CONFIG ===
 POLL_INTERVAL = int(os.getenv('POLL_INTERVAL', '600'))  # Default 600 seconds (10 minutes)
 print(f"Poll interval set to: {POLL_INTERVAL} seconds ({POLL_INTERVAL/60} minutes)")
+
+# === HEARTBEAT CONFIG ===
+HEARTBEAT_URL = (os.getenv('HEARTBEAT_URL') or '').strip()
+HEARTBEAT_API_KEY = (os.getenv('HEARTBEAT_API_KEY') or '').strip()
+HEARTBEAT_NAME = (os.getenv('HEARTBEAT_NAME') or 'MCS - LATM Audio Checker').strip()
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
@@ -353,6 +358,31 @@ def post_latm_sources_to_teams(affected):
     print(f"Posted {len(affected)} AAC LATM source(s) to Teams")
 
 
+def send_heartbeat():
+    """Tell the heartbeat monitor this run succeeded and when the next one is due."""
+    if not HEARTBEAT_URL:
+        print("HEARTBEAT_URL is not set — skipping heartbeat")
+        return
+
+    now = datetime.now(timezone.utc)
+    next_expected = now + timedelta(seconds=POLL_INTERVAL)
+    payload = {
+        "name": HEARTBEAT_NAME,
+        "current_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "next_expected_utc": next_expected.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    headers = {"Content-Type": "application/json"}
+    if HEARTBEAT_API_KEY:
+        headers["X-API-Key"] = HEARTBEAT_API_KEY
+
+    try:
+        r = requests.post(HEARTBEAT_URL, json=payload, headers=headers, timeout=10)
+        r.raise_for_status()
+        print(f"Heartbeat sent (next expected {payload['next_expected_utc']})")
+    except Exception as e:
+        print(f"Heartbeat failed: {e}")
+
+
 def run_latm_check():
     response = get_all_channels_stats()
     affected = find_aac_latm_sources(response)
@@ -371,6 +401,7 @@ if __name__ == "__main__":
     while True:
         try:
             run_latm_check()
+            send_heartbeat()
         except Exception as e:
             print(f"LATM check failed: {e}")
         if run_once:

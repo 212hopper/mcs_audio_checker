@@ -17,6 +17,9 @@ services:
       - SQL_PASSWORD=${SQL_PASSWORD}
       - POLL_INTERVAL=${POLL_INTERVAL:-600}
       - TEAMS_WEBHOOK_URL=${TEAMS_WEBHOOK_URL}
+      - HEARTBEAT_URL=${HEARTBEAT_URL}
+      - HEARTBEAT_API_KEY=${HEARTBEAT_API_KEY}
+      - HEARTBEAT_NAME=${HEARTBEAT_NAME:-MCS - LATM Audio Checker}
     logging:
       driver: "json-file"
       options:
