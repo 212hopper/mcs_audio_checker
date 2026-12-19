@@ -60,6 +60,10 @@ TEAMS_WEBHOOK_URL = (os.getenv('TEAMS_WEBHOOK_URL') or '').strip().strip('"').st
 POLL_INTERVAL = int(os.getenv('POLL_INTERVAL', '600'))  # Default 600 seconds (10 minutes)
 print(f"Poll interval set to: {POLL_INTERVAL} seconds ({POLL_INTERVAL/60} minutes)")
 
+# === PTS INTERVAL CHECK CONFIG ===
+PTS_INTERVAL_THRESHOLD = float(os.getenv('PTS_INTERVAL_THRESHOLD', '2000'))
+print(f"PTS interval threshold: {PTS_INTERVAL_THRESHOLD}")
+
 # === HEARTBEAT CONFIG ===
 HEARTBEAT_URL = (os.getenv('HEARTBEAT_URL') or '').strip()
 HEARTBEAT_API_KEY = (os.getenv('HEARTBEAT_API_KEY') or '').strip()
@@ -358,6 +362,141 @@ def post_latm_sources_to_teams(affected):
     print(f"Posted {len(affected)} AAC LATM source(s) to Teams")
 
 
+def parse_pts_interval(component):
+    """Return pts_interval as float, or None if missing/unparseable."""
+    raw = component.get("pts_interval")
+    if raw is None or raw == "":
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def format_pts_value(value):
+    if value == int(value):
+        return str(int(value))
+    return str(value)
+
+
+def format_pts_pid_summary(video_components):
+    parts = []
+    for comp in video_components:
+        pid = comp.get("pid")
+        interval = parse_pts_interval(comp)
+        if interval is None:
+            parts.append(f"PID {pid}")
+        else:
+            parts.append(f"PID {pid}: {format_pts_value(interval)} ms")
+    return ", ".join(parts)
+
+
+def find_high_pts_sources(api_response, threshold=None):
+    """Return _A/_B/_C/_D sources with a video component PTS interval over the threshold."""
+    if threshold is None:
+        threshold = PTS_INTERVAL_THRESHOLD
+    items = api_response.get("data", []) if isinstance(api_response, dict) else api_response
+    if not isinstance(items, list):
+        return []
+
+    affected = []
+    for source in items:
+        label = source.get("label")
+        if not is_alarm_source(label):
+            continue
+        status = source.get("status") or {}
+        components = status.get("components") or []
+        high_pts_video = []
+        for component in components:
+            if str(component.get("content_type", "")).lower() != "video":
+                continue
+            interval = parse_pts_interval(component)
+            if interval is None:
+                continue
+            if interval > threshold:
+                high_pts_video.append(component)
+        if high_pts_video:
+            affected.append({
+                "label": label,
+                "uuid": source.get("uuid"),
+                "device": source.get("device"),
+                "video": high_pts_video,
+            })
+    return affected
+
+
+def format_pts_findings(affected):
+    """Build source-name + PID/interval lines for logs and Teams."""
+    lines = []
+    for source in affected:
+        name = source.get("label") or source.get("uuid") or "unknown source"
+        lines.append(f"{name} — {format_pts_pid_summary(source['video'])}")
+    return lines
+
+
+def post_pts_sources_to_teams(affected):
+    """Post source names, video PIDs, and PTS intervals to Teams. No-op when the list is empty."""
+    if not affected:
+        return
+
+    if not TEAMS_WEBHOOK_URL:
+        print("TEAMS_WEBHOOK_URL is not set — skipping Teams post")
+        return
+
+    threshold_text = format_pts_value(PTS_INTERVAL_THRESHOLD)
+    title = f"Video PTS interval over {threshold_text} ms"
+    lines = format_pts_findings(affected)
+    text = (
+        f"{len(affected)} source(s) with video PTS interval over {threshold_text} ms:\n\n"
+        + "\n".join(f"- {line}" for line in lines)
+    )
+    facts = []
+    for source in affected:
+        name = source.get("label") or source.get("uuid") or "unknown source"
+        facts.append({"title": name, "value": format_pts_pid_summary(source["video"])})
+
+    payload = {
+        "text": text,
+        "title": title,
+        "type": "message",
+        "attachments": [
+            {
+                "contentType": "application/vnd.microsoft.card.adaptive",
+                "contentUrl": None,
+                "content": {
+                    "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+                    "type": "AdaptiveCard",
+                    "version": "1.4",
+                    "body": [
+                        {
+                            "type": "TextBlock",
+                            "size": "Medium",
+                            "weight": "Bolder",
+                            "text": title,
+                        },
+                        {
+                            "type": "TextBlock",
+                            "text": (
+                                "The following sources have a video PID PTS interval over "
+                                f"{threshold_text} ms. Investigate these lines or escalate to the "
+                                "supplier if they are for an upcoming event:"
+                            ),
+                            "wrap": True,
+                        },
+                        {
+                            "type": "FactSet",
+                            "facts": facts,
+                        },
+                    ],
+                },
+            }
+        ],
+    }
+    r = requests.post(TEAMS_WEBHOOK_URL, json=payload, timeout=15)
+    r.raise_for_status()
+    print(f"Posted {len(affected)} high PTS-interval source(s) to Teams")
+
+
 def send_heartbeat():
     """Tell the heartbeat monitor this run succeeded and when the next one is due."""
     if not HEARTBEAT_URL:
@@ -383,24 +522,29 @@ def send_heartbeat():
         print(f"Heartbeat failed: {e}")
 
 
-def run_latm_check():
+def run_checks():
     response = get_all_channels_stats()
-    affected = find_aac_latm_sources(response)
-    if not affected:
+    latm_affected = find_aac_latm_sources(response)
+    pts_affected = find_high_pts_sources(response)
+    if not latm_affected and not pts_affected:
         print(f"Nothing found, sleeping for {int(POLL_INTERVAL / 60)} minutes")
-        return []
+        return [], []
 
-    for line in format_latm_findings(affected):
+    for line in format_latm_findings(latm_affected):
         print(line)
-    post_latm_sources_to_teams(affected)
-    return affected
+    post_latm_sources_to_teams(latm_affected)
+
+    for line in format_pts_findings(pts_affected):
+        print(line)
+    post_pts_sources_to_teams(pts_affected)
+    return latm_affected, pts_affected
 
 
 if __name__ == "__main__":
     run_once = "--once" in sys.argv
     while True:
         try:
-            run_latm_check()
+            run_checks()
             send_heartbeat()
         except Exception as e:
             print(f"LATM check failed: {e}")
