@@ -62,7 +62,7 @@ print(f"Poll interval set to: {POLL_INTERVAL} seconds ({POLL_INTERVAL/60} minute
 
 # === PTS INTERVAL CHECK CONFIG ===
 PTS_INTERVAL_THRESHOLD = float(os.getenv('PTS_INTERVAL_THRESHOLD', '2000'))
-print(f"PTS interval threshold: {PTS_INTERVAL_THRESHOLD}")
+print(f"PTS interval / PTS-PCR gap threshold: {PTS_INTERVAL_THRESHOLD}")
 
 # === HEARTBEAT CONFIG ===
 HEARTBEAT_URL = (os.getenv('HEARTBEAT_URL') or '').strip()
@@ -362,9 +362,15 @@ def post_latm_sources_to_teams(affected):
     print(f"Posted {len(affected)} AAC LATM source(s) to Teams")
 
 
-def parse_pts_interval(component):
-    """Return pts_interval as float, or None if missing/unparseable."""
-    raw = component.get("pts_interval")
+PTS_METRIC_LABELS = (
+    ("pts_interval", "pts_interval"),
+    ("pts_pcr_gap", "pts_pcr_gap"),
+)
+
+
+def parse_pts_metric(component, field):
+    """Return a numeric PTS timing field, or None if missing/unparseable."""
+    raw = component.get(field)
     if raw is None or raw == "":
         return None
     try:
@@ -379,20 +385,35 @@ def format_pts_value(value):
     return str(value)
 
 
-def format_pts_pid_summary(video_components):
+def high_pts_metrics(component, threshold=None):
+    """Return (field, label, value) tuples that exceed the threshold."""
+    if threshold is None:
+        threshold = PTS_INTERVAL_THRESHOLD
+    exceeded = []
+    for field, label in PTS_METRIC_LABELS:
+        value = parse_pts_metric(component, field)
+        if value is not None and value > threshold:
+            exceeded.append((field, label, value))
+    return exceeded
+
+
+def format_pts_pid_summary(video_components, threshold=None):
     parts = []
     for comp in video_components:
         pid = comp.get("pid")
-        interval = parse_pts_interval(comp)
-        if interval is None:
+        exceeded = high_pts_metrics(comp, threshold)
+        if not exceeded:
             parts.append(f"PID {pid}")
-        else:
-            parts.append(f"PID {pid}: {format_pts_value(interval)} ms")
+            continue
+        metrics = ", ".join(
+            f"{label} {format_pts_value(value)} ms" for _, label, value in exceeded
+        )
+        parts.append(f"PID {pid}: {metrics}")
     return ", ".join(parts)
 
 
 def find_high_pts_sources(api_response, threshold=None):
-    """Return _A/_B/_C/_D sources with a video component PTS interval over the threshold."""
+    """Return _A/_B/_C/_D sources with video PTS interval or PTS-PCR gap over the threshold."""
     if threshold is None:
         threshold = PTS_INTERVAL_THRESHOLD
     items = api_response.get("data", []) if isinstance(api_response, dict) else api_response
@@ -410,10 +431,7 @@ def find_high_pts_sources(api_response, threshold=None):
         for component in components:
             if str(component.get("content_type", "")).lower() != "video":
                 continue
-            interval = parse_pts_interval(component)
-            if interval is None:
-                continue
-            if interval > threshold:
+            if high_pts_metrics(component, threshold):
                 high_pts_video.append(component)
         if high_pts_video:
             affected.append({
@@ -435,7 +453,7 @@ def format_pts_findings(affected):
 
 
 def post_pts_sources_to_teams(affected):
-    """Post source names, video PIDs, and PTS intervals to Teams. No-op when the list is empty."""
+    """Post source names, video PIDs, and over-threshold PTS timings to Teams. No-op when empty."""
     if not affected:
         return
 
@@ -444,10 +462,10 @@ def post_pts_sources_to_teams(affected):
         return
 
     threshold_text = format_pts_value(PTS_INTERVAL_THRESHOLD)
-    title = f"Video PTS interval over {threshold_text} ms"
+    title = f"Video PTS timing over {threshold_text} ms"
     lines = format_pts_findings(affected)
     text = (
-        f"{len(affected)} source(s) with video PTS interval over {threshold_text} ms:\n\n"
+        f"{len(affected)} source(s) with video PTS interval or PTS-PCR gap over {threshold_text} ms:\n\n"
         + "\n".join(f"- {line}" for line in lines)
     )
     facts = []
@@ -477,8 +495,8 @@ def post_pts_sources_to_teams(affected):
                         {
                             "type": "TextBlock",
                             "text": (
-                                "The following sources have a video PID PTS interval over "
-                                f"{threshold_text} ms. Investigate these lines or escalate to the "
+                                "The following sources have a video PID PTS interval or PTS-PCR gap "
+                                f"over {threshold_text} ms. Investigate these lines or escalate to the "
                                 "supplier if they are for an upcoming event:"
                             ),
                             "wrap": True,
@@ -494,7 +512,7 @@ def post_pts_sources_to_teams(affected):
     }
     r = requests.post(TEAMS_WEBHOOK_URL, json=payload, timeout=15)
     r.raise_for_status()
-    print(f"Posted {len(affected)} high PTS-interval source(s) to Teams")
+    print(f"Posted {len(affected)} high PTS-timing source(s) to Teams")
 
 
 def send_heartbeat():
