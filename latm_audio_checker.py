@@ -44,14 +44,41 @@ password = os.getenv('MCS_PASSWORD')
 if not username or not password:
     raise Exception("MCS_USERNAME and MCS_PASSWORD environment variables are required")
 
-# === SQL SERVER CONFIG ===
-SQL_SERVER = os.getenv('SQL_SERVER')
-SQL_DATABASE = os.getenv('SQL_DATABASE')
-SQL_USERNAME = os.getenv('SQL_USERNAME')
+# === SQL SERVER CONFIG (TAG user database; never master, never sa) ===
+FORBIDDEN_SQL_DATABASES = frozenset({"master", "model", "msdb", "tempdb"})
+
+
+def normalize_sql_server(server):
+    """ODBC/SQL Server uses a comma before the port (host,port), not a colon."""
+    if not server:
+        return server
+    server = server.strip()
+    if server.count(":") == 1:
+        host, port = server.rsplit(":", 1)
+        if port.isdigit():
+            rewritten = f"{host},{port}"
+            print(f"WARNING: SQL_SERVER used colon before port; rewriting to {rewritten}")
+            return rewritten
+    return server
+
+
+SQL_SERVER = normalize_sql_server(os.getenv('SQL_SERVER'))
+SQL_DATABASE = (os.getenv('SQL_DATABASE') or '').strip()
+SQL_USERNAME = (os.getenv('SQL_USERNAME') or '').strip()
 SQL_PASSWORD = os.getenv('SQL_PASSWORD')
 
-if not SQL_SERVER or not SQL_USERNAME or not SQL_PASSWORD:
-    raise Exception("SQL_SERVER, SQL_USERNAME, and SQL_PASSWORD environment variables are required")
+if not SQL_SERVER or not SQL_DATABASE or not SQL_USERNAME or not SQL_PASSWORD:
+    raise Exception(
+        "SQL_SERVER, SQL_DATABASE, SQL_USERNAME, and SQL_PASSWORD environment variables are required"
+    )
+
+if SQL_DATABASE.lower() in FORBIDDEN_SQL_DATABASES:
+    raise Exception(
+        f"SQL_DATABASE={SQL_DATABASE!r} is a system database. Use TAG (a user database), not master."
+    )
+
+if SQL_USERNAME.lower() == "sa":
+    raise Exception("SQL_USERNAME must not be sa. Use tag_sql (db_owner of TAG only).")
 
 # === TEAMS WEBHOOK CONFIG ===
 TEAMS_WEBHOOK_URL = (os.getenv('TEAMS_WEBHOOK_URL') or '').strip().strip('"').strip("'")
@@ -85,16 +112,30 @@ def get_jwt_exp(token):
         return 0
 
 
-# === Single DB connection function ===
-def get_db_connection():
-    return pyodbc.connect(
-        f'Driver={{ODBC Driver 18 for SQL Server}};'
-        f'Server={SQL_SERVER};'
-        f'Database={SQL_DATABASE};'
-        f'UID={SQL_USERNAME};'
-        f'PWD={SQL_PASSWORD};'
-        f'TrustServerCertificate=yes;'
+def build_connection_string():
+    return (
+        "Driver={ODBC Driver 18 for SQL Server};"
+        f"Server={SQL_SERVER};"
+        f"Database={SQL_DATABASE};"
+        f"UID={SQL_USERNAME};"
+        f"PWD={SQL_PASSWORD};"
+        "Encrypt=yes;"
+        "TrustServerCertificate=yes;"
     )
+
+
+def get_db_connection():
+    conn = pyodbc.connect(build_connection_string())
+    cursor = conn.cursor()
+    cursor.execute("SELECT DB_NAME(), SUSER_SNAME()")
+    db_name, login_name = cursor.fetchone()
+    if (db_name or "").lower() in FORBIDDEN_SQL_DATABASES or (login_name or "").lower() == "sa":
+        conn.close()
+        raise Exception(
+            f"Refusing session in system database or as sa "
+            f"(database={db_name!r}, login={login_name!r}). Connect to TAG as tag_sql."
+        )
+    return conn
 
 
 def get_token_columns(base_url):
